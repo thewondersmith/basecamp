@@ -20,20 +20,29 @@ CHANNEL_IDS = [
     "UCoookXUzPciGrEZEXmh4Jjg",  # Sesame Street
     "UCPlwvN0w4qFSP1FllALB92w",  # Numberblocks
     "UCfPyVJEBD7Di1YYjTdS2v8g",  # Homeschool Pop
-    "UCH-_hzb2ILSCo9ftVSnrCIQ",  # Peekaboo Kidz
     "UC5XMF3Inoi8R9nSI8ChOsdQ",  # Art for Kids Hub
     "UC5uIZ2KOZZeQDQo_Gsi_qbQ",  # Cosmic Kids Yoga
     "UCXVCgDuD_QCkI7gTKU7-tpg",  # Nat Geo Kids
     "UCxEmDFo1yUbbxjEb9RjitVA",  # Wild Kratts
     "UC6USPnJ8bCWGnR9TuDLuaKA",  # Simple History
     "UCP-Ng5SXUEt0VE-TXqRdL6g",  # LEGO
-    "UCddiUEpeqJcYeBxX1IVBKvQ",  # How To Cook That
-    "UCekQr9znsk2vWxBo3YiLq2w",  # Epic Gardening
     "UCMOqf8ab-42UUQIdVoKwjlQ",  # Practical Engineering
     "UCAgIIvpEGwYe6YBxpq_GAhg",  # Design Squad Global
     "UCFpEwFz8VFMBEiBzIggUG8g",  # Royal Opera House
     "UC5uIZ2KOZZeQDQo_Gsi_qbQ",  # Cosmic Kids
 ]
+
+# Removed: three IDs labelled Peekaboo Kidz, How To Cook That and Epic Gardening
+# really pointed at The Yogscast, The Verge and You Suck At Cooking.
+
+# Channels made for children: still allowed in when the AI filter is unavailable.
+KIDS_CHANNELS = {
+    "SciShow Kids", "Sesame Street", "Numberblocks", "Homeschool Pop",
+    "Art for Kids Hub", "Cosmic Kids Yoga", "Nat Geo Kids", "Wild Kratts",
+    "Design Squad",
+}
+
+FILTER_MODEL = "claude-sonnet-5-5"
 
 # ── POP ARTISTS (search API, 100 units each) ─────────────────────────────
 # Specific songs to always include
@@ -131,6 +140,9 @@ def fetch_artist_videos(artist_name):
                 continue
             if is_short(title):
                 continue
+            # Search also returns re-uploads and fan clips; keep only the real channel
+            if not is_music and channel != artist_name:
+                continue
             entry = {
                 "id": vid,
                 "title": title,
@@ -151,50 +163,82 @@ def is_short(title):
     return any(x in t for x in ["#shorts", "#short", "shorts"])
 
 
-def filter_with_claude(videos):
-    if not videos:
-        return []
-    approved = []
+def load_json(path, default):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+PROMPT = (
+    "You are the safety filter for a video site used by kids aged 7-9 without an adult "
+    "beside them. Judge each video by its title and channel. If you are unsure, reject it.\n"
+    "APPROVE: science, nature, math, history, humor, animation, crafts, animals, space, "
+    "experiments, geography, storytelling, art, yoga, food, plants, gardening, cooking, "
+    "coding, technology, engineering, ballet, dance, wildlife, and clean pop songs by "
+    "Taylor Swift, Sabrina Carpenter, Olivia Rodrigo, Ariana Grande, Katy Perry, "
+    "Billie Eilish, Dua Lipa, Meghan Trainor and Lady Gaga\n"
+    "REJECT, even from a science or education channel: drugs, alcohol, death and dying, "
+    "cancer, frightening diseases, mental illness, weight loss, sex, reproduction, swearing, "
+    "horror, war, crime, cults, weapons or explosives, real violence, politics, "
+    "religious content, dangerous challenges, rage content, adult gaming, toy unboxing hauls\n"
+    "REJECT in music: songs with explicit, sexual or drug lyrics, celebrity gossip or dating "
+    "news, fan edits, horror or anime edits, and vague titles that don't name a song\n"
+    "ALWAYS APPROVE the songs themselves: Lady Gaga Angel Down, Ghost and Pals, Amygdala's "
+    "Rag Doll. Still reject gossip, edits, swearing or content warnings in their titles.\n"
+)
+
+
+def ask_claude(batch):
+    """Return the set of approved positions. Raises if there is no usable answer."""
+    items = [{"i": j, "title": v["title"], "channel": v["channel"]}
+             for j, v in enumerate(batch)]
+    r = requests.post(
+        "https://api.anthropic.com/v1/messages",
+        headers={
+            "Content-Type": "application/json",
+            "x-api-key": ANTHROPIC_KEY,
+            "anthropic-version": "2023-06-01"
+        },
+        json={
+            "model": FILTER_MODEL,
+            "max_tokens": 8000,
+            "messages": [{"role": "user", "content": (
+                PROMPT + f"Videos:\n{json.dumps(items)}\n"
+                "Reply ONLY with JSON array like: [{\"i\":0,\"ok\":true}]. No other text."
+            )}]
+        },
+        timeout=120
+    )
+    data = r.json()
+    if not r.ok:
+        raise RuntimeError(f"HTTP {r.status_code}: {data.get('error', {}).get('message', '')}")
+    text = "".join(b.get("text", "") for b in data["content"] if b.get("type") == "text")
+    results = json.loads(text[text.index("["):text.rindex("]") + 1])
+    return {x["i"] for x in results if x.get("ok") is True}
+
+
+def filter_with_claude(videos, previous):
+    """Filter in batches. If a call fails, nothing new gets in unchecked: only
+    made-for-kids channels and videos already on the site are kept."""
+    previous_ids = {v["id"] for v in previous}
+    approved, failed = [], 0
     for i in range(0, len(videos), 30):
         batch = videos[i:i+30]
-        items = [{"i": j, "title": v["title"], "channel": v["channel"]}
-                 for j, v in enumerate(batch)]
-        prompt = (
-            "Filter YouTube videos for kids aged 7-9. Be permissive but apply these rules:\n"
-            "APPROVE: science, nature, math, history, humor, animation, crafts, animals, space, "
-            "experiments, geography, storytelling, art, yoga, music videos, pop music, "
-            "Taylor Swift, Sabrina Carpenter, Olivia Rodrigo, Ariana Grande, Katy Perry, "
-            "Billie Eilish, Dua Lipa, Meghan Trainor, food, fruit, plants, gardening, "
-            "cooking, coding, technology, engineering, ballet, dance, wildlife\n"
-            "REJECT: religious content, Jesus, church, prayer, worship, scary/horror, "
-            "real violence, sexual content, political drama, dangerous challenges, "
-            "rage content, adult gaming, toy unboxing hauls\n"
-            "ALWAYS APPROVE regardless of topic: Lady Gaga Angel Down, Ghost and Pals, Amygdala Ragdoll\n"
-            f"Videos:\n{json.dumps(items)}\n"
-            "Reply ONLY with JSON array like: [{\"i\":0,\"ok\":true}]. No other text."
-        )
         try:
-            r = requests.post(
-                "https://api.anthropic.com/v1/messages",
-                headers={
-                    "Content-Type": "application/json",
-                    "x-api-key": ANTHROPIC_KEY,
-                    "anthropic-version": "2023-06-01"
-                },
-                json={
-                    "model": "claude-sonnet-4-20250514",
-                    "max_tokens": 2000,
-                    "messages": [{"role": "user", "content": prompt}]
-                },
-                timeout=60
-            )
-            text = r.json()["content"][0]["text"].replace("```json","").replace("```","").strip()
-            results = json.loads(text)
-            ok = {x["i"] for x in results if x.get("ok") is not False}
-            approved.extend(batch[j] for j in range(len(batch)) if j in ok)
+            ok = ask_claude(batch)
+            approved.extend(v for j, v in enumerate(batch) if j in ok)
         except Exception as e:
+            failed += 1
             print(f"    claude error: {e}")
-            approved.extend(batch)
+            approved.extend(v for v in batch
+                            if v["id"] in previous_ids
+                            or (not v.get("music") and v["channel"].strip() in KIDS_CHANNELS))
+    if failed:
+        print(f"::warning::AI filter failed on {failed} batch(es); unchecked videos were held back")
+        have = {v["id"] for v in approved}
+        approved.extend(v for v in previous if v["id"] not in have)
     return approved
 
 
@@ -225,7 +269,11 @@ def main():
         all_videos.extend(vids)
 
     print(f"\nBefore filter: {len(all_videos)}")
-    filtered = filter_with_claude(all_videos)
+    blocked = load_json("blocked.json", {})
+    unique = {v["id"]: v for v in all_videos if v["id"] not in blocked}
+    previous = [v for v in load_json("videos.json", {}).get("videos", [])
+                if v["id"] not in blocked]
+    filtered = filter_with_claude(list(unique.values()), previous)
     print(f"After filter: {len(filtered)}")
 
     music_count = sum(1 for v in filtered if v.get("music"))
